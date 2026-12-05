@@ -392,6 +392,7 @@ noinst_HEADERS = \
 	reputation.h \
 	respond-reject-libnet11.h \
 	respond-reject.h \
+	rule-compile-cache.h \
 	runmode-af-packet.h \
 	runmode-af-xdp.h \
 	runmode-dpdk.h \
@@ -962,6 +963,7 @@ libsuricata_c_a_SOURCES = \
 	reputation.c \
 	respond-reject-libnet11.c \
 	respond-reject.c \
+	rule-compile-cache.c \
 	runmode-af-packet.c \
 	runmode-af-xdp.c \
 	runmode-dpdk.c \
@@ -1205,6 +1207,7 @@ EXTRA_DIST = \
 	tests/detect-tls-version.c \
 	tests/detect-ipaddr.c \
 	tests/detect.c \
+	tests/rule-compile-cache.c \
 	tests/stream-tcp.c \
 	tests/output-json-stats.c
 

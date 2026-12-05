@@ -39,6 +39,7 @@
 #include "detect-engine-analyzer.h"
 #include "detect-engine-mpm.h"
 #include "detect-engine-sigorder.h"
+#include "rule-compile-cache.h"
 
 #include "util-detect.h"
 #include "util-threshold-config.h"
@@ -56,6 +57,178 @@ extern int rule_reload;
 extern int engine_analysis;
 static bool fp_engine_analysis_set = false;
 bool rule_engine_analysis_set = false;
+
+static thread_local RccSha256 rule_compile_fp_hasher;
+static thread_local bool rule_compile_fp_active = false;
+
+#define RCC_LOAD_DEFAULT_TTL_SECONDS 86400U
+#ifndef SGH_CACHE_DIR
+#define SGH_CACHE_DIR "/var/lib/suricata/cache/sgh"
+#endif
+#define RCC_LOAD_DEFAULT_CACHE_DIR SGH_CACHE_DIR "/rule-compile"
+
+static bool RuleCompileCacheConfigEnabled(void)
+{
+    int enabled = 0;
+    if (SCConfGetBool("detect.rule-compile-cache.enabled", &enabled) == 1)
+        return enabled != 0;
+    return false;
+}
+
+static const char *RuleCompileCacheConfigPath(void)
+{
+    const char *path = NULL;
+    if (SCConfGet("detect.rule-compile-cache.path", &path) == 1 && path != NULL &&
+        path[0] != '\0') {
+        return path;
+    }
+    return RCC_LOAD_DEFAULT_CACHE_DIR;
+}
+
+static uint64_t RuleCompileCacheConfigTtlSeconds(void)
+{
+    intmax_t ttl = RCC_LOAD_DEFAULT_TTL_SECONDS;
+    if (SCConfGetInt("detect.rule-compile-cache.ttl-seconds", &ttl) == 1 && ttl >= 0)
+        return (uint64_t)ttl;
+    return RCC_LOAD_DEFAULT_TTL_SECONDS;
+}
+
+static const char *RuleCompileCacheConfigRulesetVersion(void)
+{
+    const char *version = NULL;
+    if (SCConfGet("detect.rule-compile-cache.ruleset-version", &version) == 1 &&
+        version != NULL) {
+        return version;
+    }
+    return "";
+}
+
+static void RuleCompileCacheFingerprintBegin(void)
+{
+    if (!RuleCompileCacheConfigEnabled()) {
+        rule_compile_fp_active = false;
+        return;
+    }
+    RccContentHasherInit(&rule_compile_fp_hasher);
+    rule_compile_fp_active = true;
+}
+
+static void RuleCompileCacheFingerprintRule(const char *source, const char *rule)
+{
+    if (!rule_compile_fp_active || rule == NULL)
+        return;
+    RccContentHasherAddRule(&rule_compile_fp_hasher, source, (const uint8_t *)rule,
+            strlen(rule));
+}
+
+static void RuleCompileCacheRecordResult(DetectEngineCtx *de_ctx)
+{
+    if (!rule_compile_fp_active)
+        return;
+
+    uint8_t content_digest[RCC_DIGEST_LEN];
+    RccContentHasherFinal(&rule_compile_fp_hasher, content_digest);
+
+    const char *profile = "medium";
+    const char *profile_config = NULL;
+    if (SCConfGet("detect.profile", &profile_config) == 1 && profile_config != NULL &&
+        profile_config[0] != '\0') {
+        profile = profile_config;
+    }
+    const char *mpm_context = "auto";
+    const char *mpm_context_config = NULL;
+    if (SCConfGet("detect.sgh-mpm-context", &mpm_context_config) == 1 &&
+        mpm_context_config != NULL && mpm_context_config[0] != '\0') {
+        mpm_context = mpm_context_config;
+    }
+    int runmode_id = SCRunmodeGet();
+    char runmode[32];
+    snprintf(runmode, sizeof(runmode), "%d", runmode_id);
+    const char *mpm_name = mpm_table[de_ctx->mpm_matcher].name != NULL ?
+                                   mpm_table[de_ctx->mpm_matcher].name :
+                                   "unknown";
+    const char *ruleset_id = strlen(de_ctx->config_prefix) > 0 ? de_ctx->config_prefix :
+                                                                 "default";
+
+    RccOption options[] = {
+            {.name = "mpm-matcher", .value = mpm_name},
+            {.name = "detect.profile", .value = profile},
+            {.name = "detect.sgh-mpm-context", .value = mpm_context},
+            {.name = "runmode", .value = runmode},
+            {.name = "config-prefix", .value = ruleset_id},
+    };
+    RccCompileContext context = {
+            .key_format_version = RCC_KEY_FORMAT_VERSION,
+            .engine_version = PROG_VER,
+            .ruleset_id = ruleset_id,
+            .ruleset_version = RuleCompileCacheConfigRulesetVersion(),
+            .options = options,
+            .options_count = sizeof(options) / sizeof(options[0]),
+    };
+
+    RccIdentity identity;
+    if (RccIdentityCompute(&context, content_digest, &identity) != RCC_OK) {
+        SCLogWarning("Rule compile cache fingerprint calculation failed");
+        return;
+    }
+
+    RccCacheConfig cache_config = {
+            .cache_dir = RuleCompileCacheConfigPath(),
+            .ttl_seconds = RuleCompileCacheConfigTtlSeconds(),
+            .max_entries = RCC_DEFAULT_MAX_ENTRIES,
+    };
+    RccCache *cache = RccCacheOpen(&cache_config);
+    if (cache == NULL) {
+        SCLogWarning("Rule compile cache unavailable at %s; continuing without cache",
+                cache_config.cache_dir);
+        return;
+    }
+
+    RccBuildResult lookup;
+    int rc = RccCacheLookup(cache, &identity, &lookup);
+    if (rc == RCC_OK && lookup.outcome == RCC_HIT) {
+        SCLogInfo("Rule compile cache hit for ruleset fingerprint %02x%02x%02x%02x",
+                identity.key[0], identity.key[1], identity.key[2], identity.key[3]);
+        RccBufferFree(&lookup.artifact);
+        RccCacheClose(cache);
+        return;
+    }
+    RccBufferFree(&lookup.artifact);
+
+    char receipt[512];
+    int receipt_len = snprintf(receipt, sizeof(receipt),
+            "suricata-rule-compile-receipt-v1\n"
+            "engine-version=%s\n"
+            "ruleset-id=%s\n"
+            "ruleset-version=%s\n"
+            "rules-loaded=%" PRId32 "\n"
+            "rules-failed=%" PRId32 "\n"
+            "rules-skipped=%" PRId32 "\n"
+            "files-processed=%" PRId32 "\n",
+            PROG_VER, ruleset_id, context.ruleset_version,
+            de_ctx->sig_stat.good_sigs_total, de_ctx->sig_stat.bad_sigs_total,
+            de_ctx->sig_stat.skipped_sigs_total, de_ctx->sig_stat.total_files);
+    if (receipt_len < 0 || (size_t)receipt_len >= sizeof(receipt)) {
+        SCLogWarning("Rule compile cache receipt too large");
+        RccCacheClose(cache);
+        return;
+    }
+
+    RccBuffer artifact = {.data = (uint8_t *)receipt, .size = (size_t)receipt_len};
+    RccBuildResult published;
+    rc = RccCachePublish(cache, &identity, &artifact, cache_config.ttl_seconds, &published);
+    if (rc == RCC_OK) {
+        SCLogInfo("Rule compile cache published fingerprint %02x%02x%02x%02x with TTL %" PRIu64
+                  " seconds%s",
+                identity.key[0], identity.key[1], identity.key[2], identity.key[3],
+                cache_config.ttl_seconds, published.collision_count > 0 ?
+                        " (fingerprint collision retained)" : "");
+        RccBufferFree(&published.artifact);
+    } else {
+        SCLogWarning("Rule compile cache publish failed: %d", rc);
+    }
+    RccCacheClose(cache);
+}
 
 static char *DetectLoadCompleteSigPathWithKey(
         const DetectEngineCtx *de_ctx, const char *default_key, const char *sig_file)
@@ -175,6 +348,8 @@ static int DetectLoadSigFile(DetectEngineCtx *de_ctx, const char *sig_file, int 
 
         /* Reset offset. */
         offset = 0;
+
+        RuleCompileCacheFingerprintRule(sig_file, line);
 
         de_ctx->rule_file = sig_file;
         de_ctx->rule_line = lineno - multiline;
@@ -384,6 +559,7 @@ static int LoadFirewallRuleFiles(DetectEngineCtx *de_ctx)
 int SigLoadSignatures(DetectEngineCtx *de_ctx, char *sig_file, bool sig_file_exclusive)
 {
     SCEnter();
+    RuleCompileCacheFingerprintBegin();
 
     SCConfNode *rule_files;
     SCConfNode *file = NULL;
@@ -514,6 +690,8 @@ skip_regular_rules:
     /* Setup the signature group lookup structure and pattern matchers */
     if (SigGroupBuild(de_ctx) < 0)
         goto end;
+
+    RuleCompileCacheRecordResult(de_ctx);
 
     ret = 0;
 

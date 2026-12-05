@@ -119,6 +119,7 @@
 #include "source-pcap-file-helper.h"
 
 #include "output-json-stats.h"
+#include "rule-compile-cache.h"
 
 #ifdef OS_WIN32
 #include "win32-syscall.h"
@@ -229,6 +230,7 @@ static void RegisterUnittests(void)
     UtilCIDRTests();
     OutputJsonStatsRegisterTests();
     CoredumpConfigRegisterTests();
+    RuleCompileCacheRegisterTests();
 }
 #endif
 

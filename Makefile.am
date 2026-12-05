@@ -12,6 +12,8 @@ EXTRA_DIST = ChangeLog COPYING LICENSE suricata.yaml.in \
 	     scripts/docs-debian-minimal-build.sh \
 	     scripts/docs-ubuntu-minimal-build.sh \
        scripts/evedoc.py \
+	     scripts/test-rule-compile-cache.sh \
+	     benches/rule_compile_cache_bench.c \
 	     examples/plugins
 SUBDIRS = rust src plugins qa rules doc etc python ebpf \
           $(SURICATA_UPDATE_DIR)

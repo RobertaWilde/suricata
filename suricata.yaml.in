@@ -1892,6 +1892,25 @@ detect:
   # Accepts a combination of time units (s,m,h,d,w,y).
   # Omit to use the default, 0 to disable.
   # sgh-mpm-caching-max-age: 7d
+  # Rule-set compile cache invalidation table.
+  #
+  # The cache key is a SHA-256 identity over every logical rule line, the
+  # Suricata/engine version, the optional externally managed ruleset version,
+  # and compilation options such as the MPM matcher and detection profile.
+  # The table stores the ruleset fingerprint, compiled artifact, checksum,
+  # creation time and expiry time. Changed rule content, versions or options
+  # produce a new key; corrupt tables/artifacts are quarantined/rebuilt and
+  # concurrent rebuilds are single-flighted in-process and locked across
+  # processes.
+  rule-compile-cache:
+    enabled: yes
+    path: @e_sghcachedir@/rule-compile
+    # Validity period in seconds for a fingerprint-to-artifact table row.
+    ttl-seconds: 86400
+    # Optional ruleset/release version supplied by suricata-update, a package
+    # or an operator. Leave empty to derive the key only from rule content
+    # and engine/options.
+    ruleset-version: ""
   # inspection-recursion-limit: 3000
   # maximum number of times a tx will get logged for rules without app-layer keywords
   # stream-tx-log-limit: 4

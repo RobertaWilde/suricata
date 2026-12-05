@@ -116,3 +116,39 @@ and consistent update:
 Suricata will continue to process packets during the update process. Note that additional system
 memory is used during the reload process as a new detection engine and the reloaded rules are
 associated with it.
+
+Rule Compile Cache Invalidation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The rule compile cache maintains a persistent ``ruleset fingerprint -> compiled artifact ->
+validity period`` table under ``detect.rule-compile-cache.path``. The fingerprint covers every
+logical rule line after multiline continuation, the Suricata/engine version, the optional
+``detect.rule-compile-cache.ruleset-version`` value, and compilation options such as the MPM
+matcher and detection profile. Length framing and domain separation prevent concatenation
+ambiguity; the fingerprint uses SHA-256 and every table record and artifact has an integrity
+check.
+
+A row is considered valid only when its full identity matches, its artifact checksum and size
+match, and the current time is before its expiry time. Rule content, version or option changes
+produce a different key and therefore force a rebuild. A corrupt table is quarantined and replaced
+by an empty table; a corrupt or missing artifact removes its row and rebuilds it. Identical
+fingerprint keys with different component digests are retained as collision-distinct rows instead
+of reusing the wrong artifact. Within a Suricata process, concurrent requests for one key share a
+single rebuild; across processes, a per-key ``flock`` and atomic table replacement provide the same
+single-flight guarantee.
+
+The cache is configured under ``detect.rule-compile-cache``:
+
+::
+
+  detect:
+    rule-compile-cache:
+      enabled: yes
+      path: /var/lib/suricata/cache/sgh/rule-compile
+      ttl-seconds: 86400
+      ruleset-version: ""
+
+The implementation includes built-in unit tests selected with
+``suricata -u RuleCompileCache`` and a standalone boundary/performance harness:
+``scripts/test-rule-compile-cache.sh``. The harness generates 100,000 rules and fails if
+fingerprint calculation exceeds 500 ms.
